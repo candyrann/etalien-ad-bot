@@ -55,7 +55,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/wsxjwa233-afk/etalien-ad-bot.git
+git clone https://github.com/candyrann/etalien-ad-bot.git
 cd etalien-ad-bot
 
 # 1. 复制配置，改 adb 路径 / 设备序列号（serial 留空会自动找 MuMu 端口）
