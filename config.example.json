@@ -1,0 +1,23 @@
+{
+  "adb": "E:/MuMu/MuMuPlayer/nx_device/12.0/shell/adb.exe",
+  "serial": "",
+  "package": "com.etalien.booster",
+  "main_activity": ".ui.MainActivity",
+  "max_ads": 9,
+  "poll_interval": 1.5,
+  "ad_open_timeout": 20,
+  "ad_loading_timeout": 20,
+  "ad_min_watch": 30,
+  "ad_default_watch": 40,
+  "fresh_app_each_ad": false,
+  "fresh_app_warmup_sec": 20,
+  "nofill_max_retries": 30,
+  "nofill_retry_wait_sec": 0,
+  "max_fail_streak": 3,
+  "total_timeout_min": 60,
+  "keep_foreground": false,
+  "save_shots": true,
+  "clean_apk": false,
+  "fast_ad_exit": true,
+  "fast_ad_wait_sec": 6
+}

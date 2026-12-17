@@ -1,0 +1,18 @@
+# local / generated
+logs/
+__pycache__/
+*.pyc
+*.pyo
+config.json
+tmp_lsp/
+tmp/
+
+# personal workspace memory (WorkBuddy)
+.workbuddy/
+
+# third-party binaries (downloaded locally, not redistributed here)
+tools/oaidfix/
+
+# venv
+.venv/
+venv/
