@@ -701,9 +701,12 @@ def main(argv=None) -> int:
     ap.add_argument("--clean-apk", action="store_true", help="清理本次运行新增的安装包")
     ap.add_argument("--nofill-retries", type=int, help="无填充时最多重试几轮")
     ap.add_argument("--nofill-wait", type=int, help="无填充重试间隔秒数")
+    ap.add_argument("--serial", help="设备序列号或 主机:端口，覆盖 config.json 的 serial（如 127.0.0.1:16416）")
     args = ap.parse_args(argv)
 
     cfg = json.load(open(args.config, encoding="utf-8"))
+    if args.serial:
+        cfg["serial"] = args.serial
     if args.max_ads:
         cfg["max_ads"] = args.max_ads
     if args.foreground:

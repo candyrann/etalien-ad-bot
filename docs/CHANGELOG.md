@@ -1,3 +1,12 @@
+## 0.18：全自动 adb 连接（不用再手动 adb connect）
+
+- 问题：`config.json` 填了 `serial`（如 127.0.0.1:16416）时旧代码直接跳过 `_auto_serial()`，根本不会 `adb connect`；adb server 一重启 / 模拟器一重开就报 device not found
+- 现在 `Device` 初始化即自动连接：tcp 设备反复 `adb connect` 直到 `device`（最多 `connect_timeout` 45s，处理 offline/unauthorized）；USB 序列号等它出现在 `adb devices`
+- serial 留空：优先轮询 MuMu 端口（16384/16416/16448/16480/16512/7555），再退到其它在线设备/USB
+- 运行中 `device not found` / `offline`：自动 disconnect+重连一次并重试该命令
+- `bot.py` 新增 `--serial 127.0.0.1:16416` 覆盖 config
+- 实测：`adb kill-server` 后直接 `python abot/bot.py --max-ads 1` → 1 秒内连上 16416，正常跑完并到账；`diagnose.py` 同样自动连
+
 # 外星人加速器 · 看广告领时长 自动化
 
 在 MuMu 模拟器里自动完成「看广告 免费玩」任务：点入口 → 打开激励广告 → 停留够时长 → 关闭 → 校验奖励到账 → 循环。
