@@ -33,6 +33,7 @@
 - **全自动**：点击 → 广告识别（不依赖广告长什么样，认 Activity）→ 退出 → 到账校验 → 下一轮
 - **快退出模式**：广告页出现后停 `fast_ad_wait_sec`（默认 12 秒），然后**用 `am start` 把 MainActivity 拉回前台**（**不要按返回键**：返回会触发广告的「确定退出/放弃奖励」流程，奖励可能不到账），实测奖励照样到账
 - **20 秒原则**：点击后 20 秒内没出广告 → 直接杀掉应用重开再点（不做任何长时间空等）
+- **长跑不中断（0.20）**：失败不再「3 次就停」——每轮失败自动保存现场（截图 + UI 树 + logcat）→ 重启应用 → 递增退避 → 继续跑，直到今日额度全部领完（或到硬上限 `max_runtime_min` / `max_attempts`）；ADB 掉线、UI 抓取异常、应用崩溃都在主循环内自愈
 - **自动适配**：不写死分辨率，按钮用控件文本 + 屏幕比例兜底定位
 - **安全优先**：广告页只点白名单控件（跳过/关闭），绝不点广告正文/下载/跳转；进了安装器、应用商店、浏览器等外部界面一个按钮都不点，只按返回；运行前后审计 `/sdcard/Download` 有没有多出 apk
 - **配套工具**：`diagnose.py` 环境自检、`selftest.py` 安全层回归测试、`monitor.py` 只读时间线监控（帮你抓「手动操作到底发生了什么」）
@@ -68,7 +69,7 @@ python diagnose.py
 # 3. 只看不点
 python abot/bot.py --dry-run
 
-# 4. 开跑（默认最多 9 个）
+# 4. 开跑（默认一直跑到今日额度全部领完）
 python abot/bot.py
 ```
 
@@ -77,7 +78,8 @@ python abot/bot.py
 - `check.bat` = 环境自检
 - `run.bat` = 全自动跑（默认按 `config.json`，可加 `--max-ads 3` 等参数）
 
-日志在 `logs/run-YYYYMMDD.log`，异常截图/广告页截图在 `logs/shots/`。
+日志在 `logs/run-YYYYMMDD.log`；每次运行另有完整档案 `logs/runs/session-YYYYMMDD-HHMMSS/`：
+`events.jsonl`（每个事件的结构化记录）、`summary.json`（成功数/失败分类/耗时）、`diag/<序号>_<原因>/`（失败现场：`screen.png`、`ui.xml`、`focus.txt`、`logcat.txt`、`meta.json`）。
 
 > 跑之前先把模拟器开机、应用装好并登录、停在外星仔首页即可；应用没开会自动启动。
 
@@ -292,7 +294,13 @@ I/OctopusRewardLoader( nnnn): onRewardVideoCached
 | `adb` | MuMu 自带 adb 路径 | 换安装位置改这里 |
 | `serial` | 空 = 自动探测 | 留空：自动轮询 `127.0.0.1:16384/16416/16448/…` 找在线的 MuMu，找不到再用 USB 设备；也可直接填 `127.0.0.1:16416` 指定实例；开了多个实例建议填写 |
 | `package` / `main_activity` | `com.etalien.booster` / `.ui.MainActivity` | 主页判定依据 |
-| `max_ads` | 9 | 本次最多完成几个 |
+| `until_done` | true | 一直跑到今日额度全部领完（页面提示已看完 / 进度停满不再变化） |
+| `max_ads` | 9 | `until_done=false` 时的成功个数上限 |
+| `max_attempts` | 120 | 最大点击次数硬上限 |
+| `max_runtime_min` | 180 | 最长运行分钟数硬上限 |
+| `reward_verify_sec` | 6 | 广告结束后回主页核对进度的轮询秒数（奖励延迟写入） |
+| `retry_base_delay_sec` / `retry_max_delay_sec` | 2 / 12 | 失败重启后的退避时间 = min(base×连续失败次数, max) |
+| `retry_long_delay_sec` | 8 | 连续失败 ≥4 次时额外追加的等待秒数 |
 | `ad_open_timeout` | 20 | 点击后等广告出现的秒数，超时即重启应用重试 |
 | `ad_loading_timeout` | 20 | 页面显示「加载中」时最多等多久 |
 | `ad_min_watch` / `ad_default_watch` | 30 / 40 | 非快速模式下的停留秒数 |
@@ -300,10 +308,7 @@ I/OctopusRewardLoader( nnnn): onRewardVideoCached
 | `fast_ad_wait_sec` | 12 | 快速退出的停留秒数（6 秒时偶尔「进度未变」，12 秒实测稳定到账） |
 | `fresh_app_each_ad` | false | true=每次点广告前都先重启应用（配合 `fresh_app_warmup_sec`） |
 | `fresh_app_warmup_sec` | 20 | 重启后等主页就绪的最长秒数 |
-| `nofill_max_retries` | 30 | 无广告时最多重试多少轮 |
-| `nofill_retry_wait_sec` | 0 | 重试前额外等待（0=重启完直接点） |
-| `max_fail_streak` | 3 | 连续几次拿不到收益就停 |
-| `total_timeout_min` | 60 | 整轮总时长上限 |
+| `nofill_retry_wait_sec` | 0 | 兼容旧参数；现在无填充一律自动重启重试 |
 | `keep_foreground` | false | 是否把模拟器窗口置前（默认后台操作） |
 | `save_shots` | true | 异常/进广告页时截图 |
 | `clean_apk` | false | 结束前清理本次运行新增的安装包 |
@@ -313,12 +318,13 @@ I/OctopusRewardLoader( nnnn): onRewardVideoCached
 ## 命令行
 
 ```text
-python abot/bot.py                          # 全自动（默认最多 9 个）
-python abot/bot.py --max-ads 21             # 最多尝试 21 个（一天上限）
+python abot/bot.py                          # 全自动，一直跑到今日额度全部领完
+python abot/bot.py --max-ads 3 --no-until-done   # 只成功 3 个就停
+python abot/bot.py --max-minutes 60 --max-attempts 60  # 自定义硬上限
 python abot/bot.py --dry-run                # 只看状态，不点击
 python abot/bot.py --foreground             # 把模拟器窗口置前
 python abot/bot.py --clean-apk              # 清理本次新增安装包
-python abot/bot.py --nofill-retries 10 --nofill-wait 0
+python abot/bot.py --serial 127.0.0.1:16416 # 临时指定设备
 python diagnose.py                          # 环境自检
 python monitor.py --seconds 480             # 只读监控手动操作（记录 focus/广告日志/截图）
 python selftest.py                          # 安全层回归测试
@@ -333,12 +339,12 @@ python selftest.py                          # 安全层回归测试
 
 | 症状 | 原因 / 处理 |
 |---|---|
-| 一直停在「看广告 领时长」不动 | 旧逻辑会等 90 秒；现在 `ad_open_timeout=20`，20 秒没广告就杀应用重开再点。日志里应该每 ~35 秒能看到一次「点击」 |
+| 一直停在「看广告 领时长」不动 | `ad_open_timeout=20`，20 秒没广告就重启应用再点；失败会自动退避继续，不会停 |
 | 一直「广告加载失败，点击重试」/ 各来源都无填充 | **没做 OAID 修复**（见上文一节）；先 `adb logcat -d \| grep -i oaid` 看是否 `Invalid Android OAID` |
 | 广告页黑屏，只有左上返回 | 正常，视频层截不出来。脚本停 12 秒后用 `am start` 拉回主界面即可，奖励照发 |
-| 广告 2 秒自己关掉，进度不涨 | 偶发，脚本会自动再来一条 |
+| 广告 2 秒自己关掉，进度不涨 | 偶发（广告侧中断）。脚本记为 `no_reward`、保存现场、重启应用后自动继续；实测每 10 条大约遇到 1~2 次，不影响最终领完 |
 | 「进度未变」，但时长涨了 | 阶段切换时（分母从 9 变 3 变 9）属正常，脚本按「阶段推进并到账」处理 |
-| 今日刷满后 | 页面会变「今日广告已看完，请明日再来」，脚本识别后退出；过了 0 点重置 |
+| 今日刷满后 | 页面出现「今日广告已看完，请明日再来」，脚本识别后以 `quota_done` 正常退出；过了 0 点重置 |
 | 重启模拟器后又要重新修 OAID 吗 | 不用。LSPosed/模块/配置都在 `/data/adb`，重启自动加载 |
 | 模拟器窗口要开着吗 | 要（VM 得跑）；窗口可以最小化。`stay_on_while_plugged_in` 由脚本自动设置防息屏 |
 | 需要先手动 `adb connect` 吗 | 不需要。脚本启动时自己连（`serial` 为空则轮询 16384/16416/… 端口，最多等 45s）；运行中掉线会自动重连。`diagnose.py` 也是一样 |
@@ -350,7 +356,7 @@ python selftest.py                          # 安全层回归测试
 
 ```
 abot/
-  bot.py         状态机主循环（点击→等广告→退出→核对→循环）
+  bot.py         状态机主循环（点击→等广告→退出→核对→失败自愈→循环）+ 会话档案
   safety.py      场景分类、危险词/危险包、白名单关闭控件（核心防护）
   device.py      adb 封装（连接、tap、dump、focus、wm size…）
   ui.py          uiautomator XML 解析
@@ -360,6 +366,8 @@ selftest.py      安全层回归测试
 config.example.json
 run.bat / check.bat
 docs/CHANGELOG.md   开发过程与每一版踩坑记录
+logs/run-YYYYMMDD.log            文本日志
+logs/runs/session-*/             结构化会话档案（events.jsonl / summary.json / diag 现场）
 ```
 
 ---

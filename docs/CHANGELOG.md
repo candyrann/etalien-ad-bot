@@ -1,3 +1,15 @@
+## 0.20：长期运行不中断 + 结构化监控与失败现场
+
+- 问题：旧逻辑连续 3 次未到账就 `break` 退出（广告 2 秒闪退/无填充时很常见），且不保存现场、没有会话记录，失败后无法复盘
+- 重构 `Bot` 主循环：
+  - 默认 `until_done=true`：一直跑到今日额度全部领完（页面出现已看完文案 / 进度停满 4 次检查），或到达硬上限（`max_runtime_min=180`、`max_attempts=120`）
+  - 任何失败统一走 `on_fail`：记录失败分类 → 保存现场（`screen.png` / `ui.xml` / `focus.txt` / `logcat.txt` / `meta.json`）→ 重启应用 → 退避（min(2×失败次数, 12)s，连续≥4 次再 +8s）→ 继续
+  - ADB 异常自动重连；未预期异常捕获 traceback、保存现场、重启应用后继续
+  - `collect_reward` 轮询 `reward_verify_sec=6s` 等奖励写入；识别到「今日额度已全部领完」直接判成功并收尾
+  - 新增 `Session` 档案：`logs/runs/session-*/events.jsonl`、`summary.json`、`diag/NNN_<原因>/`
+  - CLI：`--until-done/--no-until-done`、`--max-attempts`、`--max-minutes`
+- 实测（2026-12-19 00:43–00:51，阶段二 2/3 起步）：7 分 56 秒，10 个奖励全部到账（阶段二 3/3 + 加油包 9/9），点击 12 次，2 次失败（`ad_timeout`×1、`no_reward`×1）均自动重启恢复；时长 48:34:43 → 50:34:43（+2h 正好）；新增安装包 0；结束时 `quota_done`
+
 ## 0.19：改用 am start 回主页（不再按返回键），fast_ad_wait_sec 6 → 12
 
 - 反馈：用返回键退出广告会导致奖励不到账（返回会触发广告的「确定退出/放弃奖励」流程）

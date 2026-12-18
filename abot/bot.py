@@ -1,13 +1,19 @@
-"""外星人加速器 —— 看广告领时长 自动执行器（安全版）
+"""外星人加速器 —— 看广告领时长 自动执行器
 
-安全模型（这是本工具最重要的部分）：
-  1. **只有确认前台是「自家应用 + MainActivity + 出现主页标记文字」时才允许点业务按钮**；
-     广告页里出现「免看广告」这类字样绝不会再被误认成主页。
-  2. 广告页只允许点白名单控件：跳过 / 关闭 / 残忍离开，其它一律不碰。
-  3. 安装器、下载器、应用市场、浏览器、支付宝、以及应用自己的「下载/安装分发」页面，
-     一律**不点击**，只按返回退出。
-  4. 每次运行前后对比 /sdcard/Download，报告新增安装包（可选清理）。
-  5. 模拟器默认 60 秒熄屏会导致视频解码暂停、倒计时冻结，启动时自动关掉。
+设计目标：长期稳定运行，不因偶发失败中断；任何一个失败都能自愈并留下现场证据。
+
+安全模型：
+  1. 只有确认前台是「自家应用 + MainActivity + 出现主页标记文字」时才允许点业务按钮。
+  2. 广告页只允许点白名单控件：跳过 / 关闭 / 残忍离开。
+  3. 安装器、下载器、应用市场、浏览器、支付宝等外部界面一律不点击，只退出。
+  4. 每次运行前后审计安装包；关闭广告用 am start 拉回主界面（不按返回键）。
+  5. 模拟器默认 60 秒熄屏会让视频解码暂停，启动时自动关闭。
+
+可靠性模型（2026-12-19 重构）：
+  - 不再「连续失败 3 次就停」：失败 → 保存现场（截图/UI/日志）→ 重启应用 → 退避 → 继续，
+    直到今日额度全部领完 / 达到硬上限（默认 180 分钟或 120 次点击）。
+  - ADB 掉线、UI 抓取失败、应用崩溃等异常都在主循环内捕获并自愈，不会让脚本退出。
+  - 每次运行生成 logs/runs/session-*/events.jsonl 与 summary.json，失败现场在 diag/ 下。
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -57,6 +64,58 @@ class Log:
         self.f.close()
 
 
+class Session:
+    """一次运行的结构化档案：events.jsonl + diag 现场 + summary.json。"""
+
+    def __init__(self, log: Log):
+        self.log = log
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.dir = os.path.join(ROOT, "logs", "runs", f"session-{stamp}")
+        self.diag_dir = os.path.join(self.dir, "diag")
+        os.makedirs(self.dir, exist_ok=True)
+        self.events_path = os.path.join(self.dir, "events.jsonl")
+        self._f = open(self.events_path, "a", encoding="utf-8")
+        self.t0 = time.time()
+        self.seq = 0
+        self.counts: dict[str, int] = {}
+
+    def event(self, kind: str, **data):
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        rec = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "t": round(time.time() - self.t0, 1),
+            "event": kind,
+        }
+        rec.update(data)
+        try:
+            self._f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            self._f.flush()
+        except Exception:
+            pass
+
+    def next_diag_dir(self, tag: str) -> str:
+        self.seq += 1
+        safe = re.sub(r"[^0-9A-Za-z_\-]+", "_", tag)[:40] or "diag"
+        d = os.path.join(self.diag_dir, f"{self.seq:03d}_{safe}")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def finish(self, summary: dict):
+        summary = dict(summary)
+        summary["session_dir"] = os.path.relpath(self.dir, ROOT)
+        summary["counts"] = self.counts
+        summary["duration_sec"] = round(time.time() - self.t0, 1)
+        try:
+            with open(os.path.join(self.dir, "summary.json"), "w", encoding="utf-8") as f:
+                json.dump(summary, f, ensure_ascii=False, indent=2, default=str)
+        except Exception:
+            pass
+        try:
+            self._f.close()
+        except Exception:
+            pass
+
+
 def _raise_mumu():
     if os.name != "nt":
         return False
@@ -92,14 +151,25 @@ class Bot:
         self.pkg = cfg["package"]
         self.main_act = cfg.get("main_activity", ".ui.MainActivity")
         self.shot_dir = os.path.join(ROOT, "logs", "shots")
+        self.session = Session(log)
         self.done = 0
+        self.attempts = 0
         self.fail_streak = 0
         self.stage_full = 0
         self.danger_count = 0
-        self.nofill_retries = 0
         self.app_fresh = False
+        self.quota_done = False
+        self.stop_reason = ""
+        self.last_progress = None
+        self.fail_reasons: dict[str, int] = {}
         self._screen = (0, 0)
         self.apk_before: set[str] = set()
+
+    def event(self, kind: str, **data):
+        base = dict(attempts=self.attempts, done=self.done,
+                    fail_streak=self.fail_streak, progress=self.last_progress)
+        base.update(data)
+        self.session.event(kind, **base)
 
     def screen(self):
         """缓存屏幕分辨率（适配不同机型/模拟器实例）。"""
@@ -116,10 +186,13 @@ class Bot:
         while time.time() - t0 < timeout:
             if self.dry:
                 return True
-            if self.scene().state == safety.S_MAIN:
-                if ui.progress(self.dump()):
-                    return True
-            time.sleep(2)
+            try:
+                if self.scene().state == safety.S_MAIN:
+                    if ui.progress(self.dump()):
+                        return True
+            except AdbError:
+                pass
+            time.sleep(1.5)
         return False
 
     # ============ 场景 ============
@@ -128,11 +201,19 @@ class Bot:
 
     def dump(self):
         xml = self.dev.dump_ui()
-        return ui.parse(xml) if xml else []
+        if not xml:
+            return []
+        try:
+            return ui.parse(xml)
+        except Exception:
+            return []
 
     def shot(self, tag):
         if self.cfg.get("save_shots", True):
-            self.dev.screencap(os.path.join(self.shot_dir, f"{datetime.now():%H%M%S}_{tag}.png"))
+            try:
+                self.dev.screencap(os.path.join(self.shot_dir, f"{datetime.now():%H%M%S}_{tag}.png"))
+            except Exception:
+                pass
 
     @staticmethod
     def label(nodes, click) -> str:
@@ -141,6 +222,57 @@ class Bot:
             if n.text and x1 <= n.cx <= x2 and y1 <= n.cy <= y2:
                 return n.text
         return click.text or "按钮"
+
+    def capture_diag(self, tag: str, extra: dict | None = None):
+        """保存失败现场：截图 + UI 树 + 前台 + logcat 尾部 + meta。"""
+        if self.dry:
+            return None
+        d = self.session.next_diag_dir(tag)
+        try:
+            self.dev.screencap(os.path.join(d, "screen.png"))
+        except Exception:
+            pass
+        try:
+            xml = self.dev.dump_ui()
+            with open(os.path.join(d, "ui.xml"), "w", encoding="utf-8") as f:
+                f.write(xml or "")
+        except Exception:
+            pass
+        try:
+            focus = self.dev.focus()
+        except Exception:
+            focus = ""
+        try:
+            with open(os.path.join(d, "focus.txt"), "w", encoding="utf-8") as f:
+                f.write(focus)
+        except Exception:
+            pass
+        try:
+            tail = self.dev.shell("logcat -d -v time 2>/dev/null | tail -400", timeout=20)
+            with open(os.path.join(d, "logcat.txt"), "w", encoding="utf-8", errors="replace") as f:
+                f.write(tail or "")
+        except Exception:
+            pass
+        meta = {
+            "tag": tag,
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "focus": focus,
+            "attempts": self.attempts,
+            "done": self.done,
+            "fail_streak": self.fail_streak,
+            "progress": self.last_progress,
+        }
+        if extra:
+            meta.update(extra)
+        try:
+            with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2, default=str)
+        except Exception:
+            pass
+        rel = os.path.relpath(d, ROOT)
+        self.log(f"   📁 现场已保存：{rel}")
+        self.event("diag_saved", dir=rel, tag=tag)
+        return d
 
     # ============ 环境 ============
     def prepare(self):
@@ -159,24 +291,36 @@ class Bot:
 
     def wake(self):
         if not self.dry:
-            self.dev.shell("input keyevent KEYCODE_WAKEUP")
+            try:
+                self.dev.shell("input keyevent KEYCODE_WAKEUP", timeout=15)
+            except AdbError:
+                pass
 
     def list_apks(self) -> set[str]:
         """扫描可能落安装包的位置：Download（含穿山甲 .csj 等隐藏缓存）+ 各应用数据目录。"""
         out = self.dev.shell(
-            "find /sdcard/Download /sdcard/Android/data -name '*.apk' 2>/dev/null"
+            "find /sdcard/Download /sdcard/Android/data -name '*.apk' 2>/dev/null",
+            timeout=40,
         )
         return {x.strip() for x in out.splitlines() if x.strip().lower().endswith(".apk")}
 
     def report_apks(self):
-        now = self.list_apks()
+        try:
+            now = self.list_apks()
+        except AdbError:
+            return []
         new = sorted(now - self.apk_before)
         if not new:
             return []
         self.log(f"⚠ 本次运行期间新增 {len(new)} 个安装包：")
         for p in new:
-            size = self.dev.shell(f"du -h '{p}' 2>/dev/null | cut -f1").strip()
+            size = ""
+            try:
+                size = self.dev.shell(f"du -h '{p}' 2>/dev/null | cut -f1").strip()
+            except AdbError:
+                pass
             self.log(f"    {p}  ({size})")
+        self.event("new_apks", files=new)
         if self.cfg.get("clean_apk"):
             for p in new:
                 self.dev.shell(f"rm -f '{p}'")
@@ -212,6 +356,7 @@ class Bot:
         """安装器/下载器/浏览器/市场/支付：只退出，绝不点任何按钮。"""
         self.danger_count += 1
         self.log(f"   ⛔ 拦截：{sc.reason} —— 不做任何点击，退出")
+        self.event("danger_blocked", pkg=sc.pkg, act=sc.act)
         self.shot("danger")
         self.dev.back()
         time.sleep(1.5)
@@ -251,10 +396,7 @@ class Bot:
         return (best, "") if best else (None, "未找到入口按钮")
 
     def tap_guarded(self, x, y, what: str, expect: str = safety.S_MAIN) -> bool:
-        """点击前再确认一次场景符合预期，避免界面切换瞬间点错。
-
-        主页业务按钮 expect=S_MAIN；广告页关闭控件 expect=S_AD。
-        """
+        """点击前再确认一次场景符合预期，避免界面切换瞬间点错。"""
         sc = self.scene()
         if sc.state != expect:
             self.log(f"   ✋ 放弃点击「{what}」：场景已变成 {sc.state}")
@@ -290,7 +432,10 @@ class Bot:
 
     def logcat_clear(self):
         if not self.dry:
-            self.dev.shell("logcat -c")
+            try:
+                self.dev.shell("logcat -c")
+            except AdbError:
+                pass
 
     def ad_fail_reasons(self) -> list[str]:
         """读取聚合广告(ly_ad)的竞价失败原因，用于判断是「没人给广告」还是单纯慢。"""
@@ -312,13 +457,7 @@ class Bot:
         return reasons[:8]
 
     def wait_ad_open(self, timeout: float) -> tuple:
-        """等广告出现。返回 (结果, 原因列表)。结果: ad / danger / nofill / timeout。
-
-        实测（2026-12-15 02:58）：点击 02:58:15.933 → KsRewardVideoActivity 02:58:45.940，
-        隔了整整 30 秒；另一次 5 秒（02:47:28→33）、另一次 22s 时长。所以：
-        - 看到 onAdFailedToLoad 只代表聚合层 5 家没给，**绝不能放弃/重启**，要一直等兜底渠道；
-        - 之前脚本 3s 判失败 + 15s 宽限 = 18s 就 force-stop，正好掐死 30 秒才到的广告。
-        """
+        """等广告出现。返回 (结果, 原因列表)。结果: ad / danger / nofill / timeout。"""
         t0 = time.time()
         first_fail = None
         reasons = []
@@ -328,7 +467,7 @@ class Bot:
                 return "ad", []
             sc = self.scene()
             if sc.state == safety.S_AD:
-                self.log(f"   广告已打开（等待 {time.time() - t0:.0f}s）")
+                self.log(f"   广告已打开（等待 {time.time() - t0:.0f}s，{sc.act.split('.')[-1]}）")
                 if first_fail is not None:
                     self.log(f"   ✓ 聚合层失败后由兜底渠道补上（失败后等了 {time.time() - first_fail:.0f}s）")
                 return "ad", reasons
@@ -342,7 +481,7 @@ class Bot:
                     reasons = rs
                     self.log(
                         f"   ! 聚合层无填充（{len(rs)} 条）——不重启不放弃，继续等兜底渠道"
-                        f"（实测最晚 ~30s 才出）最长 {timeout:.0f}s"
+                        f"（最长 {timeout:.0f}s）"
                     )
                 if first_fail is not None and time.time() - last_note > 10:
                     last_note = time.time()
@@ -350,23 +489,35 @@ class Bot:
             time.sleep(1.2)
         return ("nofill" if reasons else "timeout"), reasons
 
-    def recover_app(self, why: str = "复位卡死的「加载中」状态", warmup: bool = True):
-        """关闭应用并重新打开（复位卡死的加载状态/准备下一次点击）。
-
-        2026-12-17 用户要求：不要长等待。重启后只要主页渲染出来就立刻可以点，
-        最多等 fresh_app_warmup_sec（默认 20s）让主页就绪，不再固定死等 25s。
-        """
+    def recover_app(self, why: str = "复位状态", warmup: bool = False):
+        """关闭应用并重新打开。warmup=True 时等待主页渲染就绪（上限 fresh_app_warmup_sec）。"""
         self.log(f"   ↻ 重启应用（{why}）")
         if not self.dry:
-            self.dev.shell(f"am force-stop {self.pkg}")
+            try:
+                self.dev.shell(f"am force-stop {self.pkg}")
+            except AdbError:
+                pass
             time.sleep(1.0)
-            self.dev.start_app(self.pkg)
+            try:
+                self.dev.start_app(self.pkg)
+            except AdbError:
+                pass
             if warmup:
                 t0 = time.time()
                 ok = self.wait_main_ready(self.cfg.get("fresh_app_warmup_sec", 20))
                 self.log(f"   ⏲ 主页就绪 {time.time() - t0:.0f}s" + ("" if ok else "（超时，仍继续）"))
         self.to_main()
         self.app_fresh = True
+
+    def ensure_app(self) -> bool:
+        try:
+            if not self.dev.is_running(self.pkg):
+                self.log("应用未运行，重新启动…")
+                self.dev.start_app(self.pkg)
+                time.sleep(5)
+        except AdbError:
+            raise
+        return self.to_main()
 
     # ============ 广告 ============
     def ad_target(self, nodes) -> int:
@@ -391,13 +542,14 @@ class Bot:
             self.reveal_main()
             return "unknown"
         target = self.ad_target(nodes)
+        self.event("ad_handle_start", act=sc.act, target=target)
         self.log(f"   广告需停留约 {target}s（{sc.act.split('.')[-1]}）")
 
         if self.cfg.get("fast_ad_exit", True):
             # ⚠ 不要按返回键退出广告：返回会触发广告的「确定退出/放弃奖励」流程，奖励可能不到账。
             # 发奖判定只看「广告 Activity 存活够时间 + 宿主主界面回到前台」，
             # 所以用 am start 把 MainActivity 拉到前台即可（不结束广告 Activity）。
-            fast = float(self.cfg.get("fast_ad_wait_sec", 6))
+            fast = float(self.cfg.get("fast_ad_wait_sec", 12))
             self.log(f"   ⏩ 快速模式：停 {fast:.0f}s 后用 am start 拉回主界面（不按返回键）")
             t0 = time.time()
             while time.time() - t0 < fast:
@@ -409,12 +561,14 @@ class Bot:
                     return "danger"
                 if sc.state != safety.S_AD:
                     self.log(f"   ✓ 广告自行结束（{int(time.time() - t0)}s）")
+                    self.event("ad_self_closed", after_sec=round(time.time() - t0, 1))
                     return "auto"
             self.reveal_main()
             if self.scene().state == safety.S_AD:
                 self.log("   ! am start 未切走，再试一次")
                 time.sleep(1.5)
                 self.reveal_main()
+            self.event("ad_fast_exit", waited=fast)
             return "fast_exit"
 
         t0 = time.time()
@@ -427,6 +581,7 @@ class Bot:
                 return "danger"
             if sc.state != safety.S_AD:
                 self.log(f"   ✓ 广告自行结束（{int(time.time() - t0)}s）")
+                self.event("ad_self_closed", after_sec=round(time.time() - t0, 1))
                 return "auto"
 
         # 到点后仅允许点白名单关闭控件
@@ -455,11 +610,154 @@ class Bot:
             return "revealed"
         return "closed"
 
+    # ============ 失败处理（自愈，不终止） ============
+    def on_fail(self, reason: str, extra: dict | None = None):
+        self.fail_streak += 1
+        self.fail_reasons[reason] = self.fail_reasons.get(reason, 0) + 1
+        self.log(f"   ✖ 本轮未成：{reason}（连续失败 {self.fail_streak} 次，累计点击 {self.attempts} 次）")
+        self.event("attempt_failed", reason=reason, extra=extra)
+        self.capture_diag(reason, extra=extra)
+        # 自愈：重启应用（新进程）→ 退避（递增，封顶）
+        base = float(self.cfg.get("retry_base_delay_sec", 2))
+        cap = float(self.cfg.get("retry_max_delay_sec", 12))
+        delay = min(base * self.fail_streak, cap)
+        self.recover_app(f"失败恢复：{reason}")
+        if self.fail_streak >= 4:
+            extra_wait = float(self.cfg.get("retry_long_delay_sec", 8))
+            self.log(f"   ⏳ 连续失败较多，额外等待 {extra_wait:.0f}s 再继续")
+            delay += extra_wait
+        self.log(f"   ⏳ 等待 {delay:.0f}s 后自动继续")
+        time.sleep(delay)
+
+    def on_reward(self, reward, before, source: str):
+        if reward is True:
+            self.done += 1
+            self.fail_streak = 0
+            self.stage_full = 0
+            self.log(f"   ✓ 第 {self.done} 个奖励到账（本次会话累计）")
+            self.event("reward_ok", source=source)
+            time.sleep(0.8)
+        else:
+            kind = "reward_unreadable" if reward is None else "no_reward"
+            self.on_fail(kind, {"before": before, "source": source})
+
+    # ============ 单步 ============
+    def step(self):
+        cfg = self.cfg
+        sc = self.scene()
+
+        if sc.state == safety.S_DANGER:
+            self.exit_danger(sc)
+            return
+
+        if sc.state == safety.S_AD:
+            before = self.last_progress
+            self.handle_ad()
+            reward = self.collect_reward(before)
+            self.on_reward(reward, before, "residual_ad")
+            return
+
+        if sc.state != safety.S_MAIN:
+            self.log(f"— 非主页（{sc.state} {sc.act}），恢复")
+            if not self.to_main():
+                self.on_fail(f"无法回主页_{sc.state}")
+            return
+
+        nodes = self.dump()
+        if not nodes:
+            self.on_fail("读不到界面")
+            return
+        texts = [n.text for n in nodes]
+
+        if safety.is_done(texts):
+            self.quota_done = True
+            self.log("✓ 页面提示今日额度已全部领完")
+            self.event("quota_done", by="page_text")
+            return
+
+        prog = ui.progress(nodes)
+        if prog:
+            self.last_progress = prog
+
+        if prog and prog[0] >= prog[1]:
+            self.stage_full += 1
+            if self.stage_full >= 4:
+                self.quota_done = True
+                self.log(f"✓ 进度停在 {prog[0]}/{prog[1]} 且无下一阶段，判定今日完成")
+                self.event("quota_done", by="stage_full")
+                return
+            self.log(f"✓ 本阶段已满 {prog[0]}/{prog[1]}，等待下一阶段出现（{self.stage_full}/4）")
+            time.sleep(2.0)
+            return
+        self.stage_full = 0
+
+        cta, why = self.find_cta(nodes)
+        if not cta:
+            self.on_fail(f"找不到入口：{why}")
+            return
+        label = self.label(nodes, cta)
+
+        if safety.is_loading(label):
+            self.log(f"   ⏳ 页面在「加载中」，等广告出现（最多 {cfg['ad_open_timeout']}s），不重复点击")
+            res, reasons = self.wait_ad_open(cfg["ad_open_timeout"])
+            if res == "ad":
+                self.handle_ad()
+                reward = self.collect_reward(prog)
+                self.on_reward(reward, prog, "loading_wait")
+            elif res == "danger":
+                pass
+            else:
+                self.log_nofill(reasons)
+                self.on_fail("loading_no_ad", {"reasons": reasons})
+            return
+
+        # ---- 正常点击 ----
+        self.attempts += 1
+        pstr = f"{prog[0]}/{prog[1]}" if prog else "?"
+        self.log(f"— {pstr} → 点击「{label[:14]}」（第 {self.attempts} 次点击）")
+        self.event("click", progress=pstr, label=label)
+        if cfg.get("fresh_app_each_ad", False) and not self.app_fresh:
+            self.recover_app("新进程首次点击才有兜底渠道广告")
+            self.attempts -= 1
+            return
+        self.logcat_clear()
+        if not self.tap_guarded(cta.cx, cta.cy, label):
+            self.attempts -= 1
+            time.sleep(1)
+            return
+        self.app_fresh = False
+
+        res, reasons = self.wait_ad_open(cfg["ad_open_timeout"])
+        if res == "danger":
+            self.attempts -= 1
+            return
+        if res != "ad":
+            self.log_nofill(reasons)
+            self.shot(f"no_ad_{res}")
+            self.event("ad_not_open", result=res, reasons=reasons)
+            self.on_fail(f"ad_{res}", {"reasons": reasons})
+            return
+
+        self.handle_ad()
+        reward = self.collect_reward(prog)
+        self.on_reward(reward, prog, "click")
+
+    def log_nofill(self, reasons):
+        if reasons:
+            self.log("   ⛔ 广告平台未返回广告：")
+            for r in reasons:
+                self.log(f"      · {r}")
+        else:
+            self.log("   ⛔ 超时内未出现广告（无竞价日志）")
+
     # ============ 主流程 ============
     def run(self) -> int:
         cfg = self.cfg
         self.log("=" * 62)
         self.log(f"设备 {self.dev.serial}  {self.dev.wm_size()}")
+        self.log(f"会话档案 {os.path.relpath(self.session.dir, ROOT)}")
+        self.event("session_start", serial=self.dev.serial, cfg={k: cfg.get(k) for k in (
+            "fast_ad_exit", "fast_ad_wait_sec", "ad_open_timeout", "max_attempts", "max_runtime_min", "until_done")})
         self.prepare()
         if cfg.get("keep_foreground"):
             self.log("置前模拟器：" + ("成功" if _raise_mumu() else "跳过"))
@@ -468,16 +766,15 @@ class Bot:
         if not self.dev.is_running(self.pkg):
             self.log("应用未运行，启动中…")
             self.dev.start_app(self.pkg)
-            time.sleep(7)
+            time.sleep(6)
         if not self.to_main():
-            self.log("× 回不到主页，停止")
-            return 2
+            self.log("   ! 首次未回到主页，交给主循环自愈")
 
-        # 冷启动后页面要 15~25 秒才渲染完（期间进度读不到、按钮是占位的）
         if not self.wait_main_ready(30):
             self.log("   ! 30s 内页面内容仍未加载完，继续等待")
         nodes = self.dump()
         p0 = ui.progress(nodes) or (0, 0)
+        self.last_progress = p0 if p0 != (0, 0) else None
         self.log(f"起始进度 {p0[0]}/{p0[1]}")
 
         if self.dry:
@@ -491,211 +788,149 @@ class Bot:
                     why,
                 )
             )
+            self.event("dry_run", state=self.scene().state)
+            self.session.finish({"result": "dry-run", "start": p0})
             return 0
 
-        deadline = time.time() + cfg["total_timeout_min"] * 60
-        while self.done < cfg["max_ads"]:
+        until_done = bool(cfg.get("until_done", True))
+        max_attempts = int(cfg.get("max_attempts", 120))
+        deadline = time.time() + float(cfg.get("max_runtime_min", 180)) * 60
+        self.log(
+            "运行策略：%s，最多点击 %d 次，最长 %s 分钟；失败自动重启/退避/继续"
+            % ("直到今日额度全部领完" if until_done else f"最多成功 {cfg.get('max_ads')} 个",
+               max_attempts, cfg.get("max_runtime_min", 180))
+        )
+
+        while True:
+            if self.quota_done:
+                self.stop_reason = "quota_done"
+                break
             if time.time() > deadline:
-                self.log("× 到达总时长上限")
+                self.stop_reason = "deadline"
+                self.log("× 到达最长运行时间上限")
                 break
-
-            sc = self.scene()
-
-            if sc.state == safety.S_DANGER:
-                self.exit_danger(sc)
-                continue
-            if sc.state == safety.S_AD:
-                self.handle_ad()
-                self.to_main()
-                continue
-            if sc.state != safety.S_MAIN:
-                self.log(f"— 非主页（{sc.state} {sc.act}），恢复")
-                if not self.to_main():
-                    self.fail_streak += 1
-                    if self.fail_streak >= cfg["max_fail_streak"]:
-                        self.log("× 反复回不到主页，停止")
-                        break
-                continue
-
-            nodes = self.dump()
-            if safety.is_done([n.text for n in nodes]):
-                self.log("✓ 页面提示今日额度已用完")
+            if not until_done and self.done >= int(cfg.get("max_ads", 9)):
+                self.stop_reason = "max_ads"
                 break
-
-            prog = ui.progress(nodes)
-            cta, why = self.find_cta(nodes)
-            if not cta:
-                self.log(f"   ! {why}")
-                self.fail_streak += 1
-                if self.fail_streak >= cfg["max_fail_streak"]:
-                    self.log("× 连续识别不到入口，停止")
-                    break
-                self.to_main()
-                time.sleep(2)
-                continue
-
-            label = self.label(nodes, cta)
-
-            if safety.is_loading(label):
-                # 关键：「加载中」很可能正是 30 秒等待窗口 —— 先等广告，不能立刻重启把窗口掐掉
-                self.log(f"   ⏳ 页面在「加载中」，先等广告（最多 {cfg['ad_open_timeout']}s），不重启")
-                res2, _ = self.wait_ad_open(cfg["ad_open_timeout"])
-                if res2 == "ad":
-                    self.handle_ad()
-                    reward = self.collect_reward(prog)
-                    if reward is True:
-                        self.done += 1
-                        self.fail_streak = 0
-                        self.nofill_retries = 0
-                    elif reward is False:
-                        self.fail_streak += 1
-                    continue
-                if res2 == "danger":
-                    self.fail_streak += 1
-                    continue
-                # 等满一整个超时窗口仍无广告，才认为卡死，重启复位
-                self.log("   ! 等满仍无广告，重启应用复位")
-                self.recover_app()
-                nodes = self.dump()
-                cta, _ = self.find_cta(nodes)
-                if not cta or safety.is_loading(self.label(nodes, cta)):
-                    sc_now = self.scene()
-                    # 重启时可能碰到开屏广告/残留广告页或短暂加载，别急停：交回主循环处理，
-                    # 连续多次都不行才停（之前这里直接 break，01:26 就这样提前停产了）
-                    if sc_now.state == safety.S_AD:
-                        self.log("   → 重启后遇到广告页，交给主循环处理")
-                    else:
-                        self.fail_streak += 1
-                        self.log(f"   ! 重启后仍无入口（{sc_now.state}，计 {self.fail_streak}）")
-                        if self.fail_streak >= cfg["max_fail_streak"]:
-                            self.log("× 连续多次重启后都不可用，停止")
-                            break
-                        time.sleep(2)
-                continue
-
-            if prog and prog[0] >= prog[1]:
-                # 阶段完成后应用会自动切到下一阶段；连续几次都没变化就认为今日结束
-                self.stage_full += 1
-                if self.stage_full >= 3:
-                    self.log(f"✓ 进度停在 {prog[0]}/{prog[1]} 不再变化，判定今日额度已用完")
-                    break
-                self.log(f"✓ 本阶段已满 {prog[0]}/{prog[1]}，等待下一阶段出现（{self.stage_full}/3）")
-                time.sleep(2.0)
-                continue
-            self.stage_full = 0
-
-            self.log(f"— {prog[0] if prog else '?'}/{prog[1] if prog else '?'} → 点击「{label[:14]}」")
-            # 实测：聚合层 5 家基本一直失败；真正出广告的是兜底渠道（sigmob / kwad webview），
-            # 而兜底渠道每个进程基本只给一次 → 每次点之前先重启应用，保证是"新进程首次点击"
-            if cfg.get("fresh_app_each_ad", True) and not getattr(self, "app_fresh", False):
-                self.recover_app("新进程首次点击才有兜底渠道广告")
-                continue
-            self.logcat_clear()
-            if not self.tap_guarded(cta.cx, cta.cy, label):
-                continue
-            self.app_fresh = False  # 这个进程已经消费过一次点击，下次需重新冷启动
-
-            res, reasons = self.wait_ad_open(cfg["ad_open_timeout"])
-            if res == "danger":
-                self.fail_streak += 1
-                continue
-            if res == "nofill":
-                self.log(f"   ⛔ 等满 {cfg['ad_open_timeout']}s 聚合层无填充且兜底渠道也没来，明细：")
-                for r in reasons:
-                    self.log(f"      · {r}")
-                self.shot("nofill")
-                self.recover_app()
-                max_r = cfg.get("nofill_max_retries", 0)
-                if self.nofill_retries < max_r:
-                    self.nofill_retries += 1
-                    wait = float(cfg.get("nofill_retry_wait_sec", 0))
-                    if wait > 0:
-                        self.log(f"   ⏳ 等待 {wait:.0f}s 后重试 [{self.nofill_retries}/{max_r}]")
-                        time.sleep(wait)
-                    else:
-                        self.log(f"   → 立即重试 [{self.nofill_retries}/{max_r}]（重启后直接点）")
-                    continue
-                self.log("× 多次尝试仍无填充：广告平台没给广告（设备/时段），稍后再跑")
+            if self.attempts >= max_attempts:
+                self.stop_reason = "max_attempts"
+                self.log(f"× 到达最大点击次数上限（{max_attempts}）")
                 break
-            if res == "timeout":
-                # 超时但没抓到失败日志：看按钮是否还在「加载中」
-                self.shot("no_ad")
-                if not self.to_main():
-                    break
-                nodes2 = self.dump()
-                cta2, _ = self.find_cta(nodes2)
-                if cta2 and safety.is_loading(self.label(nodes2, cta2)):
-                    self.log("   → 卡在加载中，重启应用复位")
-                    self.recover_app()
-                    self.fail_streak += 1
-                    if self.fail_streak >= cfg["max_fail_streak"]:
-                        self.log("× 连续几次都拉不到广告，停止")
-                        break
-                    continue
-                self.fail_streak += 1
-                self.log(f"   ! {cfg['ad_open_timeout']}s 未出现广告（计 {self.fail_streak}）")
-                if self.fail_streak >= cfg["max_fail_streak"]:
-                    self.log("× 广告持续开不出来，停止")
-                    break
-                time.sleep(2)
-                continue
+            try:
+                self.step()
+            except KeyboardInterrupt:
+                raise
+            except AdbError as e:
+                self.log(f"⚠ ADB 异常：{e} —— 尝试重连后继续")
+                self.event("adb_error", error=str(e))
+                try:
+                    self.capture_diag("adb_error", extra={"error": str(e)})
+                except Exception:
+                    pass
+                try:
+                    self.dev._reconnect()
+                except Exception:
+                    pass
+                time.sleep(4)
+            except Exception as e:
+                tb = traceback.format_exc()
+                self.log(f"⚠ 未预期异常：{type(e).__name__}: {e} —— 记录现场后重启应用继续")
+                self.event("exception", error=str(e), traceback=tb[-1500:])
+                try:
+                    self.capture_diag("exception", extra={"error": str(e)})
+                except Exception:
+                    pass
+                try:
+                    self.recover_app("异常后恢复")
+                except Exception:
+                    pass
+                time.sleep(3)
 
-            self.handle_ad()
-            reward = self.collect_reward(prog)
-            if reward is True:
-                self.done += 1
-                self.fail_streak = 0
-                self.nofill_retries = 0  # 成功后重试额度复位，否则下一轮一超时就误判「次数用完」
-            elif reward is False:
-                self.fail_streak += 1
-                if self.fail_streak >= cfg["max_fail_streak"]:
-                    self.log("× 连续未到账，停止")
-                    break
-            time.sleep(1.0)
-
-        final = ui.progress(self.dump()) or (0, 0)
+        final = None
+        try:
+            final = ui.progress(self.dump())
+        except Exception:
+            pass
+        final = final or self.last_progress or (0, 0)
         new_apks = self.report_apks()
         if self.danger_count:
             self.log(f"⚠ 本次共拦截 {self.danger_count} 次外部/安装界面")
         self.log("-" * 62)
-        self.log(f"结束：成功 {self.done} 个，进度 {p0[0]} → {final[0]}/{final[1]}，新增安装包 {len(new_apks)}")
+        self.log(
+            f"结束（{self.stop_reason}）：成功 {self.done} 个，进度 {p0[0]}/{p0[1]} → "
+            f"{final[0]}/{final[1]}，点击 {self.attempts} 次，新增安装包 {len(new_apks)}"
+        )
+        if self.fail_reasons:
+            parts = ", ".join(f"{k}×{v}" for k, v in sorted(self.fail_reasons.items(), key=lambda x: -x[1]))
+            self.log(f"失败分类：{parts}")
+        self.log(f"会话档案：{os.path.relpath(self.session.dir, ROOT)}")
+        self.event("session_end", reason=self.stop_reason, done=self.done, final=final)
+        self.session.finish({
+            "result": self.stop_reason,
+            "done": self.done,
+            "attempts": self.attempts,
+            "start": list(p0),
+            "final": list(final),
+            "fail_reasons": self.fail_reasons,
+            "todo": bool(self.quota_done),
+        })
         return 0
 
     def collect_reward(self, before):
-        """回主页核对进度。读不到重试，仍读不到返回 None（不计成功）。"""
+        """回主页核对进度。轮询等待奖励写入；读不到返回 None（不计成功）。"""
         if not self.to_main():
             return None
-        for _ in range(3):
-            after = ui.progress(self.dump())
+        verify = float(self.cfg.get("reward_verify_sec", 6))
+        deadline = time.time() + verify
+        last_after = None
+        while True:
+            nodes = self.dump()
+            texts = [n.text for n in nodes if n.text]
+            if safety.is_done(texts):
+                self.quota_done = True
+                self.log("   ✓ 今日额度已全部领完")
+                self.event("quota_done", by="reward_check")
+                return True
+            after = ui.progress(nodes)
             if after:
-                # 阶段切换：分母变了（如 阶段二 2/3 → 阶段三 0/9），说明上一阶段完成，算到账
+                last_after = after
                 if before and after[1] != before[1]:
-                    self.log(
-                        f"   ✓ 阶段推进并到账（{before[0]}/{before[1]} → {after[0]}/{after[1]}）"
-                    )
+                    self.log(f"   ✓ 阶段推进并到账（{before[0]}/{before[1]} → {after[0]}/{after[1]}）")
+                    self.last_progress = after
                     return True
                 if before and after[0] > before[0]:
                     self.log(f"   ✓ 奖励到账 {before[0]} → {after[0]}/{after[1]}")
+                    self.last_progress = after
                     return True
-                self.log(f"   ! 进度未变 {after[0]}/{after[1]}")
-                return False
+                # 同阶段未变：奖励可能延迟写入，继续轮询到超时
+            if time.time() >= deadline:
+                break
             time.sleep(1.5)
-        self.log("   ! 进度读不到（界面异常），本次不计成功")
+        if last_after:
+            self.log(f"   ! 进度未变 {last_after[0]}/{last_after[1]}")
+            self.event("reward_missing", before=before, after=last_after)
+            return False
+        self.log("   ! 进度读不到（界面异常）")
         self.shot("no_progress")
+        self.event("reward_unreadable", before=before)
         return None
 
 
 def main(argv=None) -> int:
     _utf8()
-    ap = argparse.ArgumentParser(description="外星人加速器 看广告领时长 自动化（安全版）")
+    ap = argparse.ArgumentParser(description="外星人加速器 看广告领时长 自动化")
     ap.add_argument("--config", default=os.path.join(ROOT, "config.json"))
-    ap.add_argument("--max-ads", type=int)
+    ap.add_argument("--max-ads", type=int, help="最多成功多少个（配合 --no-until-done）")
+    ap.add_argument("--until-done", action="store_true", default=None, help="一直跑到今日额度全部领完（默认）")
+    ap.add_argument("--no-until-done", dest="until_done", action="store_false", help="按 max_ads 数量停止")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--foreground", action="store_true")
     ap.add_argument("--clean-apk", action="store_true", help="清理本次运行新增的安装包")
-    ap.add_argument("--nofill-retries", type=int, help="无填充时最多重试几轮")
+    ap.add_argument("--nofill-retries", type=int, help="保留参数（无填充现在会自动无限重试）")
     ap.add_argument("--nofill-wait", type=int, help="无填充重试间隔秒数")
-    ap.add_argument("--serial", help="设备序列号或 主机:端口，覆盖 config.json 的 serial（如 127.0.0.1:16416）")
+    ap.add_argument("--max-attempts", type=int, help="最大点击次数")
+    ap.add_argument("--max-minutes", type=float, help="最长运行分钟数")
+    ap.add_argument("--serial", help="设备序列号或 主机:端口，覆盖 config.json 的 serial")
     args = ap.parse_args(argv)
 
     cfg = json.load(open(args.config, encoding="utf-8"))
@@ -703,23 +938,34 @@ def main(argv=None) -> int:
         cfg["serial"] = args.serial
     if args.max_ads:
         cfg["max_ads"] = args.max_ads
+    if args.until_done is not None:
+        cfg["until_done"] = args.until_done
     if args.foreground:
         cfg["keep_foreground"] = True
     if args.clean_apk:
         cfg["clean_apk"] = True
-    if args.nofill_retries is not None:
-        cfg["nofill_max_retries"] = args.nofill_retries
     if args.nofill_wait is not None:
         cfg["nofill_retry_wait_sec"] = args.nofill_wait
+    if args.max_attempts is not None:
+        cfg["max_attempts"] = args.max_attempts
+    if args.max_minutes is not None:
+        cfg["max_runtime_min"] = args.max_minutes
 
     log = Log(os.path.join(ROOT, "logs", f"run-{datetime.now():%Y%m%d}.log"))
+    bot = None
     try:
-        return Bot(cfg, log, dry=args.dry_run).run()
+        bot = Bot(cfg, log, dry=args.dry_run)
+        return bot.run()
     except AdbError as e:
         log(f"× ADB 错误：{e}")
         return 3
     except KeyboardInterrupt:
         log("已手动中断")
+        if bot is not None:
+            try:
+                bot.session.finish({"result": "interrupted", "done": bot.done, "attempts": bot.attempts})
+            except Exception:
+                pass
         return 130
     finally:
         log.close()

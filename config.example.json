@@ -19,5 +19,12 @@
   "save_shots": true,
   "clean_apk": false,
   "fast_ad_exit": true,
-  "fast_ad_wait_sec": 12
+  "fast_ad_wait_sec": 12,
+  "until_done": true,
+  "max_attempts": 120,
+  "max_runtime_min": 180,
+  "retry_base_delay_sec": 2,
+  "retry_max_delay_sec": 12,
+  "retry_long_delay_sec": 8,
+  "reward_verify_sec": 6
 }
