@@ -19,5 +19,5 @@
   "save_shots": true,
   "clean_apk": false,
   "fast_ad_exit": true,
-  "fast_ad_wait_sec": 6
+  "fast_ad_wait_sec": 12
 }

@@ -199,11 +199,8 @@ class Bot:
                 self.log("   → 广告页残留，拉回主页")
                 self.reveal_main()
                 continue
-            self.log(f"   → 当前 {sc.state}（{sc.act}），返回并拉回主页")
-            self.dev.back()
-            time.sleep(1.2)
-            if self.scene().state != safety.S_MAIN:
-                self.reveal_main()
+            self.log(f"   → 当前 {sc.state}（{sc.act}），用 am start 拉回主页（不按返回键）")
+            self.reveal_main()
         return self.scene().state == safety.S_MAIN
 
     def reveal_main(self):
@@ -397,10 +394,11 @@ class Bot:
         self.log(f"   广告需停留约 {target}s（{sc.act.split('.')[-1]}）")
 
         if self.cfg.get("fast_ad_exit", True):
-            # 用户实测（Android 15 实例）：黑屏广告起来后等几秒直接按返回退出，
-            # 即使提示「未获得奖励」也照样结算 —— 不必等满 22~40 秒
+            # ⚠ 不要按返回键退出广告：返回会触发广告的「确定退出/放弃奖励」流程，奖励可能不到账。
+            # 发奖判定只看「广告 Activity 存活够时间 + 宿主主界面回到前台」，
+            # 所以用 am start 把 MainActivity 拉到前台即可（不结束广告 Activity）。
             fast = float(self.cfg.get("fast_ad_wait_sec", 6))
-            self.log(f"   ⏩ 快速模式：停 {fast:.0f}s 后按返回退出（不等完整广告）")
+            self.log(f"   ⏩ 快速模式：停 {fast:.0f}s 后用 am start 拉回主界面（不按返回键）")
             t0 = time.time()
             while time.time() - t0 < fast:
                 self.wake()
@@ -412,14 +410,10 @@ class Bot:
                 if sc.state != safety.S_AD:
                     self.log(f"   ✓ 广告自行结束（{int(time.time() - t0)}s）")
                     return "auto"
-            for i in range(3):
-                if self.scene().state != safety.S_AD:
-                    break
-                if not self.dry:
-                    self.dev.back()
-                self.log(f"   ↩ 返回退出广告（{i + 1}/3）")
-                time.sleep(1.2)
+            self.reveal_main()
             if self.scene().state == safety.S_AD:
+                self.log("   ! am start 未切走，再试一次")
+                time.sleep(1.5)
                 self.reveal_main()
             return "fast_exit"
 

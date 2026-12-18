@@ -1,3 +1,10 @@
+## 0.19：改用 am start 回主页（不再按返回键），fast_ad_wait_sec 6 → 12
+
+- 反馈：用返回键退出广告会导致奖励不到账（返回会触发广告的「确定退出/放弃奖励」流程）
+- 改：`handle_ad` 快速模式 → 停 N 秒后执行 `am start -n com.etalien.booster/.ui.MainActivity` 把主界面拉到前台（不结束广告 Activity，宿主回到前台即满足发奖条件）；`to_main()` 对自家页面也不再按返回键（外部危险界面仍按返回，不点任何按钮）
+- 实测：6 秒 am start 时 3 次里 1 次到账（2 次「进度未变」）；`fast_ad_wait_sec=12` 后连续 3 条全部到账（8/9 → 阶段二 0/3 → 1/3 → 2/3，耗时 2 分 02 秒）
+- 配置默认 `fast_ad_wait_sec: 12`
+
 ## 0.18：全自动 adb 连接（不用再手动 adb connect）
 
 - 问题：`config.json` 填了 `serial`（如 127.0.0.1:16416）时旧代码直接跳过 `_auto_serial()`，根本不会 `adb connect`；adb server 一重启 / 模拟器一重开就报 device not found
