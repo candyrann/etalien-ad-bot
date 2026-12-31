@@ -26,5 +26,6 @@
   "retry_base_delay_sec": 2,
   "retry_max_delay_sec": 12,
   "retry_long_delay_sec": 8,
-  "reward_verify_sec": 6
+  "reward_verify_sec": 6,
+  "pangle_wait_sec": 46
 }

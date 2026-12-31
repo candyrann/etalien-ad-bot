@@ -17,10 +17,17 @@ S_DANGER = "DANGER"      # 安装器 / 下载器 / 浏览器 / 外部应用
 S_UNKNOWN = "UNKNOWN"    # 认不出来
 
 # 广告 Activity 特征（命中即按广告页处理，只做关闭）
+# 2026-12-31 补：之前只认 rewardvideo/adactivity 等，漏掉了穿山甲 stub、倍孜、章鱼等页面，
+# 导致广告已显示却被当成「超时未出现广告」而重启应用（ad_timeout）。
 AD_HINTS = (
-    "rewardvideo", "adactivity", "sigmob", "kwad", "pangle", "bytedance",
-    "csj", "adn", "mintegral", "gdt", "adky", "bdad", "interstitial",
-    "playable", "splashad", "openadsdk",
+    "rewardvideo", "adactivity", "ad_activity", "sigmob", "kwad", "pangle",
+    "bytedance", "byazt", "csj", "adn", "mintegral", "gdt", "adky", "bdad",
+    "interstitial", "playable", "splashad", "openadsdk",
+    "portrait",          # PortraitAdActivity / PortraitTransparentAdActivity / Stub_Standard_Portrait_Activity / WMPortraitActivity
+    "transparentad", "stub_standard",
+    "beizi", "bzdp",     # 倍孜广告页（BZDpActivity 等）
+    "octopus", "stopover",  # 章鱼广告（StopoverDialogActivity 停留页）
+    "mobreward", "ttreward", "ksreward", "wmportrait", "appsdkdex",
 )
 
 # 绝不允许出现"点一下"的外部界面：安装器、下载器、应用市场、浏览器、支付类

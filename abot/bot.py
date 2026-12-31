@@ -550,6 +550,11 @@ class Bot:
             # 发奖判定只看「广告 Activity 存活够时间 + 宿主主界面回到前台」，
             # 所以用 am start 把 MainActivity 拉到前台即可（不结束广告 Activity）。
             fast = float(self.cfg.get("fast_ad_wait_sec", 12))
+            act_low = sc.act.lower()
+            if any(k in act_low for k in ("byazt", "stub_standard", "pangle")):
+                # 穿山甲互动激励（Stub_Standard_Portrait_Activity）页面上写「再逛45秒后可领奖」，
+                # 12 秒就拉走很可能拿不到奖励，单独等够再退出
+                fast = float(self.cfg.get("pangle_wait_sec", 46))
             self.log(f"   ⏩ 快速模式：停 {fast:.0f}s 后用 am start 拉回主界面（不按返回键）")
             t0 = time.time()
             while time.time() - t0 < fast:
@@ -621,7 +626,8 @@ class Bot:
         base = float(self.cfg.get("retry_base_delay_sec", 2))
         cap = float(self.cfg.get("retry_max_delay_sec", 12))
         delay = min(base * self.fail_streak, cap)
-        self.recover_app(f"失败恢复：{reason}")
+        # warmup=True：重启后等主页真正渲染完（避免还没渲染就判「页面缺主页标记」再白重启一次）
+        self.recover_app(f"失败恢复：{reason}", warmup=True)
         if self.fail_streak >= 4:
             extra_wait = float(self.cfg.get("retry_long_delay_sec", 8))
             self.log(f"   ⏳ 连续失败较多，额外等待 {extra_wait:.0f}s 再继续")
@@ -668,6 +674,14 @@ class Bot:
             self.on_fail("读不到界面")
             return
         texts = [n.text for n in nodes]
+        if not safety.has_main_markers(texts):
+            # 冷启动/切换瞬间可能还没渲染出主页内容：先等几秒再看，别急着判失败
+            if self.wait_main_ready(8):
+                nodes = self.dump()
+                texts = [n.text for n in nodes]
+        if not safety.has_main_markers(texts) and not safety.is_done(texts):
+            self.on_fail("页面缺主页标记")
+            return
 
         if safety.is_done(texts):
             self.quota_done = True

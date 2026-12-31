@@ -1,3 +1,15 @@
+## 0.21：修复「广告已显示却被判成无广告（ad_timeout）」
+
+- 现象：2026-12-31 会话里 6 次 `ad_timeout`，日志写「超时内未出现广告（无竞价日志）」，但现场截图明明是在播广告
+- 根因：`AD_HINTS` 只写了 `pangle/bytedance/csj` 等词，而穿山甲互动激励广告的前台是 `com.byazt.rp.Stub_Standard_Portrait_Activity`，不含这些词 → 被当成「自家其它页面(APP)」；`wait_ad_open` 只认 `AD`，等满 20s 后判 ad_timeout 并 force-stop，把正在展示的广告掐死
+- 同批漏判：`com.beizi.ad.v2.activity.BZDpActivity`（倍孜）、`com.octopus.ad.internal.activity.StopoverDialogActivity`（章鱼停留页）、`cj.mobile.wm.appsdkdex.WMPortraitActivity`（wm 广告）
+- 修复：
+  - `AD_HINTS` 补 `byazt / portrait / stub_standard / transparentad / beizi / bzdp / octopus / stopover / mobreward / ttreward / kskreward / wmportrait / appsdkdex` 等
+  - 穿山甲互动激励页面写「再逛45秒后可领奖」，`handle_ad` 对其单独使用 `pangle_wait_sec=46` 再 `am start` 回主界面（其余广告仍是 12s）
+  - `on_fail` 的 `recover_app` 改为 `warmup=True`；`step` 在 MAIN 但无主页标记时先 `wait_main_ready(8)` 再判失败 —— 修掉重启后未渲染完导致的 2 次「页面缺主页标记」误报
+- 回归：selftest 新增 4 个漏判 Activity 断言（全部 PASS）
+- 待验证：下一次出现 `Stub_Standard_Portrait_Activity` 时确认 46s 后能正常到账
+
 ## 0.20：长期运行不中断 + 结构化监控与失败现场
 
 - 问题：旧逻辑连续 3 次未到账就 `break` 退出（广告 2 秒闪退/无填充时很常见），且不保存现场、没有会话记录，失败后无法复盘

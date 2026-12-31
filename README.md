@@ -306,6 +306,7 @@ I/OctopusRewardLoader( nnnn): onRewardVideoCached
 | `ad_min_watch` / `ad_default_watch` | 30 / 40 | 非快速模式下的停留秒数 |
 | `fast_ad_exit` | true | 快速退出：广告出现后停几秒，用 `am start` 拉回主界面（不按返回键） |
 | `fast_ad_wait_sec` | 12 | 快速退出的停留秒数（6 秒时偶尔「进度未变」，12 秒实测稳定到账） |
+| `pangle_wait_sec` | 46 | 穿山甲互动激励（`Stub_Standard_Portrait_Activity`，页面写「再逛45秒后可领奖」）的停留秒数，单独等够再拉回主界面 |
 | `fresh_app_each_ad` | false | true=每次点广告前都先重启应用（配合 `fresh_app_warmup_sec`） |
 | `fresh_app_warmup_sec` | 20 | 重启后等主页就绪的最长秒数 |
 | `nofill_retry_wait_sec` | 0 | 兼容旧参数；现在无填充一律自动重启重试 |
