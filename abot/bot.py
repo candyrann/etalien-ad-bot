@@ -162,6 +162,8 @@ class Bot:
         self.stop_reason = ""
         self.last_progress = None
         self.fail_reasons: dict[str, int] = {}
+        self.ad_stats: dict[str, dict] = {}
+        self.current_ad: str | None = None
         self._screen = (0, 0)
         self.apk_before: set[str] = set()
 
@@ -251,6 +253,26 @@ class Bot:
             tail = self.dev.shell("logcat -d -v time 2>/dev/null | tail -400", timeout=20)
             with open(os.path.join(d, "logcat.txt"), "w", encoding="utf-8", errors="replace") as f:
                 f.write(tail or "")
+        except Exception:
+            pass
+        try:
+            # 广告 SDK 相关日志单独存一份（全量 tail 常被 chromium/系统噪声淹没）
+            ads = self.dev.shell(
+                "logcat -d -v time 2>/dev/null | grep -iE 'KSAd|kwad|sigmob|SigAds|BeiZis|octopus|"
+                "byazt|csj|pangle|ly_ad|OADID|oaid|onAdFailed|onReward|TTAd|reward----' | tail -300",
+                timeout=20,
+            )
+            with open(os.path.join(d, "logcat_ads.txt"), "w", encoding="utf-8", errors="replace") as f:
+                f.write(ads or "")
+        except Exception:
+            pass
+        try:
+            stack = self.dev.shell(
+                "dumpsys activity activities 2>/dev/null | grep -E 'ResumedActivity|topResumedActivity|mFocusedApp' | head -10",
+                timeout=15,
+            )
+            with open(os.path.join(d, "stack.txt"), "w", encoding="utf-8", errors="replace") as f:
+                f.write(stack or "")
         except Exception:
             pass
         meta = {
@@ -543,7 +565,8 @@ class Bot:
             return "unknown"
         target = self.ad_target(nodes)
         self.event("ad_handle_start", act=sc.act, target=target)
-        self.log(f"   广告需停留约 {target}s（{sc.act.split('.')[-1]}）")
+        self.current_ad = sc.act.split(".")[-1]
+        self.log(f"   广告需停留约 {target}s（{self.current_ad}）")
 
         if self.cfg.get("fast_ad_exit", True):
             # ⚠ 不要按返回键退出广告：返回会触发广告的「确定退出/放弃奖励」流程，奖励可能不到账。
@@ -616,9 +639,36 @@ class Bot:
         return "closed"
 
     # ============ 失败处理（自愈，不终止） ============
+    def _late_reward(self, before) -> bool:
+        """失败重启后核对：有些「超时未出现广告/进度未变」的点击其实延迟到账了。"""
+        if not before or self.dry:
+            return False
+        try:
+            nodes = self.dump()
+        except Exception:
+            return False
+        texts = [n.text for n in nodes if n.text]
+        if safety.is_done(texts):
+            self.quota_done = True
+            self.log("   ✓ 上一轮奖励延迟到账：今日额度已全部领完")
+            return True
+        after = ui.progress(nodes)
+        if not after:
+            return False
+        if after[1] != before[1] or after[0] > before[0]:
+            self.log(f"   ✓ 上一轮奖励延迟到账（{before[0]}/{before[1]} → {after[0]}/{after[1]}）")
+            self.last_progress = after
+            return True
+        return False
+
     def on_fail(self, reason: str, extra: dict | None = None):
+        before = self.last_progress
+        act = self.current_ad
+        self.current_ad = None
         self.fail_streak += 1
         self.fail_reasons[reason] = self.fail_reasons.get(reason, 0) + 1
+        if act:
+            self.ad_stats.setdefault(act, {"ok": 0, "fail": 0})["fail"] += 1
         self.log(f"   ✖ 本轮未成：{reason}（连续失败 {self.fail_streak} 次，累计点击 {self.attempts} 次）")
         self.event("attempt_failed", reason=reason, extra=extra)
         self.capture_diag(reason, extra=extra)
@@ -628,6 +678,22 @@ class Bot:
         delay = min(base * self.fail_streak, cap)
         # warmup=True：重启后等主页真正渲染完（避免还没渲染就判「页面缺主页标记」再白重启一次）
         self.recover_app(f"失败恢复：{reason}", warmup=True)
+        # 重启后再核对一次：奖励可能延迟结算（实测 00:19 ad_timeout 的点击在重启后阶段直接推进）
+        if self._late_reward(before):
+            self.done += 1
+            self.fail_streak = 0
+            n = self.fail_reasons.get(reason, 0) - 1
+            if n > 0:
+                self.fail_reasons[reason] = n
+            else:
+                self.fail_reasons.pop(reason, None)
+            if act:
+                st = self.ad_stats.setdefault(act, {"ok": 0, "fail": 0})
+                st["fail"] = max(0, st["fail"] - 1)
+                st["ok"] += 1
+            self.log(f"   ✓ 第 {self.done} 个奖励到账（延迟结算）")
+            self.event("late_reward", reason=reason, act=act)
+            return
         if self.fail_streak >= 4:
             extra_wait = float(self.cfg.get("retry_long_delay_sec", 8))
             self.log(f"   ⏳ 连续失败较多，额外等待 {extra_wait:.0f}s 再继续")
@@ -640,6 +706,9 @@ class Bot:
             self.done += 1
             self.fail_streak = 0
             self.stage_full = 0
+            if self.current_ad:
+                self.ad_stats.setdefault(self.current_ad, {"ok": 0, "fail": 0})["ok"] += 1
+                self.current_ad = None
             self.log(f"   ✓ 第 {self.done} 个奖励到账（本次会话累计）")
             self.event("reward_ok", source=source)
             time.sleep(0.8)
@@ -650,6 +719,7 @@ class Bot:
     # ============ 单步 ============
     def step(self):
         cfg = self.cfg
+        self.current_ad = None
         sc = self.scene()
 
         if sc.state == safety.S_DANGER:
@@ -777,6 +847,18 @@ class Bot:
             self.log("置前模拟器：" + ("成功" if _raise_mumu() else "跳过"))
         self.apk_before = self.list_apks()
 
+        # 跨零点场景：应用进程若一直开着，页面会缓存昨天的「今日广告已看完」，
+        # 启动时先重启一次拿服务端最新的今日任务状态
+        if not self.dry and cfg.get("fresh_app_on_start", True):
+            self.log("启动前重启应用（刷新今日任务状态）")
+            try:
+                self.dev.shell(f"am force-stop {self.pkg}")
+                time.sleep(1.0)
+                self.dev.start_app(self.pkg)
+                time.sleep(4)
+            except AdbError:
+                pass
+
         if not self.dev.is_running(self.pkg):
             self.log("应用未运行，启动中…")
             self.dev.start_app(self.pkg)
@@ -877,6 +959,12 @@ class Bot:
         if self.fail_reasons:
             parts = ", ".join(f"{k}×{v}" for k, v in sorted(self.fail_reasons.items(), key=lambda x: -x[1]))
             self.log(f"失败分类：{parts}")
+        if self.ad_stats:
+            parts = ", ".join(
+                f"{k} {v['ok']}/{v['ok'] + v['fail']}"
+                for k, v in sorted(self.ad_stats.items(), key=lambda x: -(x[1]['ok'] + x[1]['fail']))
+            )
+            self.log(f"各广告源成功/尝试：{parts}")
         self.log(f"会话档案：{os.path.relpath(self.session.dir, ROOT)}")
         self.event("session_end", reason=self.stop_reason, done=self.done, final=final)
         self.session.finish({
@@ -886,6 +974,7 @@ class Bot:
             "start": list(p0),
             "final": list(final),
             "fail_reasons": self.fail_reasons,
+            "ad_stats": self.ad_stats,
             "todo": bool(self.quota_done),
         })
         return 0

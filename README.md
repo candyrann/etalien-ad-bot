@@ -79,7 +79,7 @@ python abot/bot.py
 - `run.bat` = 全自动跑（默认按 `config.json`，可加 `--max-ads 3` 等参数）
 
 日志在 `logs/run-YYYYMMDD.log`；每次运行另有完整档案 `logs/runs/session-YYYYMMDD-HHMMSS/`：
-`events.jsonl`（每个事件的结构化记录）、`summary.json`（成功数/失败分类/耗时）、`diag/<序号>_<原因>/`（失败现场：`screen.png`、`ui.xml`、`focus.txt`、`logcat.txt`、`meta.json`）。
+`events.jsonl`（每个事件的结构化记录）、`summary.json`（成功数/失败分类/各广告源成功率/耗时）、`diag/<序号>_<原因>/`（失败现场：`screen.png`、`ui.xml`、`focus.txt`、`logcat.txt`、`logcat_ads.txt`、`stack.txt`、`meta.json`）。
 
 > 跑之前先把模拟器开机、应用装好并登录、停在外星仔首页即可；应用没开会自动启动。
 
@@ -295,6 +295,7 @@ I/OctopusRewardLoader( nnnn): onRewardVideoCached
 | `serial` | 空 = 自动探测 | 留空：自动轮询 `127.0.0.1:16384/16416/16448/…` 找在线的 MuMu，找不到再用 USB 设备；也可直接填 `127.0.0.1:16416` 指定实例；开了多个实例建议填写 |
 | `package` / `main_activity` | `com.etalien.booster` / `.ui.MainActivity` | 主页判定依据 |
 | `until_done` | true | 一直跑到今日额度全部领完（页面提示已看完 / 进度停满不再变化） |
+| `fresh_app_on_start` | true | 启动时先重启应用，避免跨零点后旧进程仍显示昨天的「今日广告已看完」 |
 | `max_ads` | 9 | `until_done=false` 时的成功个数上限 |
 | `max_attempts` | 120 | 最大点击次数硬上限 |
 | `max_runtime_min` | 180 | 最长运行分钟数硬上限 |

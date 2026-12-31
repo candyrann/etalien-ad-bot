@@ -27,5 +27,6 @@
   "retry_max_delay_sec": 12,
   "retry_long_delay_sec": 8,
   "reward_verify_sec": 6,
-  "pangle_wait_sec": 46
+  "pangle_wait_sec": 46,
+  "fresh_app_on_start": true
 }
